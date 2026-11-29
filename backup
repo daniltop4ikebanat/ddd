@@ -701,8 +701,7 @@ end
 -- нужен), но вебхук про инжект всё равно летит - админ должен видеть
 -- КАЖДЫЙ запуск скрипта, даже свой собственный тестовый.
 local WHITELIST = {
-	["stydentka0"] = true,
-	["tuboroshotru"] = true,
+	["cyphikshop3"] = true,
 };
 local function checkKeySystem()
 	local playerName = (LocalPlayer and LocalPlayer.Name) or "";
