@@ -904,6 +904,26 @@ local function getHitboxExpanderSize()
 	local sz = (per and per.SizeZ and per.SizeZ > 0) and per.SizeZ or 4;
 	return sx, sy, sz;
 end
+local noSlowEnv = (getgenv and getgenv()) or _G;
+noSlowEnv.noSlowReloadUntil = noSlowEnv.noSlowReloadUntil or 0;
+noSlowEnv.noSlowReloadTool = noSlowEnv.noSlowReloadTool or nil;
+noSlowEnv.noSlowReloadStartAmmo = noSlowEnv.noSlowReloadStartAmmo or 0;
+local function isLocalReloadActive(tool)
+	if (not tool) or (os.clock() >= (noSlowEnv.noSlowReloadUntil or 0)) or (noSlowEnv.noSlowReloadTool ~= tool) then
+		if noSlowEnv.noSlowReloadTool and noSlowEnv.noSlowReloadTool ~= tool then
+			noSlowEnv.noSlowReloadUntil = 0;
+		end
+		return false;
+	end
+	local ammo = tool:FindFirstChild("Ammo");
+	local curAmmo = (ammo and ammo:IsA("ValueBase") and tonumber(ammo.Value)) or nil;
+	if curAmmo and curAmmo > (noSlowEnv.noSlowReloadStartAmmo or 0) then
+		noSlowEnv.noSlowReloadUntil = 0;
+		return false;
+	end
+	return true;
+end
+noSlowEnv.emolineIsLocalReloadActive = isLocalReloadActive;
 local lastAutoReloadAt = 0;
 local function AutoReload()
 	if not (Config.Utility and Config.Utility.AutoReload) then
@@ -926,6 +946,9 @@ local function AutoReload()
 	if reloadVal and reloadVal:IsA("BoolValue") and reloadVal.Value == true then
 		return;
 	end
+	if isLocalReloadActive(tool) then
+		return;
+	end
 	local now = os.clock();
 	if (now - lastAutoReloadAt) < 0.3 then
 		return;
@@ -941,6 +964,7 @@ end
 
 Config.Combat.NoSlowdown = (Config.Combat.NoSlowdown ~= false);
 local noSlowMoveConn = nil;
+local noSlowReloadConn = nil;
 local function isSlowdownMarker(child)
 	if not child then return false; end
 	local name = child.Name;
@@ -951,6 +975,13 @@ local function hookCharacterNoSlow(char)
 		pcall(function() noSlowMoveConn:Disconnect(); end);
 		noSlowMoveConn = nil;
 	end
+	if noSlowReloadConn then
+		pcall(function() noSlowReloadConn:Disconnect(); end);
+		noSlowReloadConn = nil;
+	end
+	noSlowEnv.noSlowReloadUntil = 0;
+	noSlowEnv.noSlowReloadTool = nil;
+	noSlowEnv.noSlowReloadStartAmmo = 0;
 	if not char then return; end
 	task.spawn(function()
 		local bodyEffects = char:WaitForChild("BodyEffects", 10);
@@ -983,6 +1014,27 @@ local function hookCharacterNoSlow(char)
 				end);
 			end);
 		end);
+		local reloadVal = bodyEffects and bodyEffects:FindFirstChild("Reload");
+		if reloadVal and reloadVal:IsA("BoolValue") then
+			local function handleReloadNoSlow()
+				if not Config.Combat.NoSlowdown then return; end
+				if not (reloadVal and reloadVal:IsA("BoolValue") and reloadVal.Value == true) then return; end
+				local startedAt = reloadVal:GetAttribute("StartedAt");
+				local endsAt = reloadVal:GetAttribute("EndsAt");
+				local dur = (type(startedAt) == "number" and type(endsAt) == "number")
+					and math.clamp(endsAt - startedAt, 0.3, 3.0)
+					or 1.6;
+				local currentTool = char:FindFirstChildWhichIsA("Tool");
+				local ammoObj = currentTool and currentTool:FindFirstChild("Ammo");
+				local currentAmmo = (ammoObj and ammoObj:IsA("ValueBase") and tonumber(ammoObj.Value)) or 0;
+				noSlowEnv.noSlowReloadUntil = os.clock() + dur;
+				noSlowEnv.noSlowReloadTool = currentTool;
+				noSlowEnv.noSlowReloadStartAmmo = currentAmmo;
+				pcall(function() reloadVal.Value = false; end);
+			end
+			handleReloadNoSlow();
+			noSlowReloadConn = connectLive(reloadVal:GetPropertyChangedSignal("Value"), handleReloadNoSlow);
+		end
 	end);
 end
 connectLive(LocalPlayer.CharacterAdded, hookCharacterNoSlow);
@@ -2997,6 +3049,23 @@ local Options = {}
                     GunModule.getCanShoot = wrappedGetCanShoot
                 end
 
+                if type(GunModule) == 'table' and type(GunModule.ActivatedCheck) == 'function' then
+                    local origActivatedCheck = (GunModule.ActivatedCheck == SAEnv.emolineWrappedActivatedCheck and SAEnv.emolineOldActivatedCheck) or GunModule.ActivatedCheck
+                    SAEnv.emolineOldActivatedCheck = origActivatedCheck
+                    local wrappedActivatedCheck = function(...)
+                        if Config.Combat and Config.Combat.NoSlowdown == true then
+                            local myChar = LocalPlayer and LocalPlayer.Character
+                            local currentTool = myChar and myChar:FindFirstChildOfClass('Tool')
+                            if currentTool and type(SAEnv.emolineIsLocalReloadActive) == 'function' and SAEnv.emolineIsLocalReloadActive(currentTool) then
+                                return false
+                            end
+                        end
+                        return origActivatedCheck(...)
+                    end
+                    SAEnv.emolineWrappedActivatedCheck = wrappedActivatedCheck
+                    GunModule.ActivatedCheck = wrappedActivatedCheck
+                end
+
                 if type(GunModule) == 'table' and type(GunModule.getAim) == 'function' and not oldGetAim then
                     oldGetAim = GunModule.getAim
                     GunModule.getAim = function(origin, range)
@@ -3261,6 +3330,11 @@ local Options = {}
                                 GunModule.getCanShoot = SAEnv.emolineOldGetCanShoot
                                 SAEnv.emolineOldGetCanShoot = nil
                                 SAEnv.emolineWrappedGetCanShoot = nil
+                            end
+                            if SAEnv.emolineOldActivatedCheck then
+                                GunModule.ActivatedCheck = SAEnv.emolineOldActivatedCheck
+                                SAEnv.emolineOldActivatedCheck = nil
+                                SAEnv.emolineWrappedActivatedCheck = nil
                             end
                         end
                     end
@@ -7778,6 +7852,7 @@ end);
 -- Р В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРЎв„ўР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В°Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В±Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС›Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В°Р В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРІвЂћвЂ“Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС›Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В»Р В Р’В Р В Р вЂ№Р В Р’В Р В РІР‚В°Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС› Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРІР‚СњР В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРЎв„ўР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В»Р В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРІвЂћвЂ“Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р В Р вЂ№Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р вЂ™Р’ВР В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В¦Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В¦Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС›Р В Р’В Р вЂ™Р’В Р В Р Р‹Р вЂ™Р’В Silent Aim - Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В±Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’ВµР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В· Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В¦Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’ВµР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРІР‚СљР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС› Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В»Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљР’ВР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљ Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В±Р В Р’В Р В Р вЂ№Р В Р’В Р В РІР‚В°Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р вЂ™Р’ВР В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В  Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС›, Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљР В Р’В Р В Р вЂ№Р В Р Р‹Р Р†Р вЂљРЎС™Р В Р’В Р вЂ™Р’В Р В РЎС›Р Р†Р вЂљР’ВР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В°
 -- Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІР‚С”Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљР’ВР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В·Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљР’ВР В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р В Р вЂ№Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’ВµР В Р’В Р В Р вЂ№Р В Р’В Р РЋРІР‚СљР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљР’В Р В Р’В Р В Р вЂ№Р В Р’В Р РЋРІР‚СљР В Р’В Р вЂ™Р’В Р В Р Р‹Р вЂ™Р’ВР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎС›Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРЎв„ўР В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљР’ВР В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћ Р В Р’В Р вЂ™Р’В Р В Р Р‹Р Р†Р вЂљРЎСљР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В°Р В Р’В Р вЂ™Р’В Р В Р Р‹Р вЂ™Р’ВР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’ВµР В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРЎв„ўР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В°, Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В° Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В¦Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’Вµ Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В  Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РІР‚вЂњР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В±Р В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРЎв„ўР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В°Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В¦Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В¦Р В Р’В Р В Р вЂ№Р В Р Р‹Р Р†Р вЂљРЎС™Р В Р’В Р В Р вЂ№Р В Р’В Р Р†Р вЂљРІвЂћвЂ“ Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’ВµР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В»Р В Р’В Р В Р вЂ№Р В Р’В Р В РІР‚В°.
 local function fireFovTriggerShot(target, mousePos)
+	if not (Config.SilentAim and Config.SilentAim.Enabled == true) then return; end
 	local started = beginFovTriggerSilent(target);
 	VirtualInputManager:SendMouseButtonEvent(mousePos.X, mousePos.Y, 0, true, game, 1);
 	task.wait(0.01);
@@ -7797,7 +7872,7 @@ local function fireFovTriggerShot(target, mousePos)
 			-- Hard cap: a stuck Rapid Fire / swap flag must not hold the bridge forever.
 			local maxReleaseAt = tick() + 1.0;
 			while not SAEnv.emolineUnloaded do
-				if not SAEnv.emolineFovTriggerEnabled then break end
+				if (not SAEnv.emolineFovTriggerEnabled) or (not (Config.SilentAim and Config.SilentAim.Enabled == true)) then break end
 				if SAEnv.emolineBurstBusy or SAEnv.emolineRapidFireHolding or SAEnv.emolineWeaponSwapBusy then
 					releaseAt = tick() + 0.08;
 				end
@@ -7818,6 +7893,7 @@ task.spawn(function()
 		if not Config.Trigger.Active then continue; end
 		if not Config.Trigger.FovTriggerActive then continue; end
 		if not SAEnv.emolineFovTriggerEnabled then continue; end
+		if not (Config.SilentAim and Config.SilentAim.Enabled == true) then continue; end
 		if isHoldingKnife() then continue; end
 		if SAEnv.emolineBurstBusy and Config.RapidFire3 and Config.RapidFire3.Enabled == true and (os.clock() - (SAEnv.emolineBurstBusySince or 0) < 1.5) then continue; end
 		if not HasAmmo() then continue; end
